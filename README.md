@@ -7,9 +7,9 @@ Real-time system monitoring dashboard for NVIDIA DGX Spark (GB10) with comprehen
 ## Features
 
 ### System Monitoring
-- **CPU Metrics** - Real-time CPU usage with per-core monitoring, brand info, and thread count
+- **CPU Metrics** - Real-time CPU usage with per-core monitoring, brand info, thread count, and live clock speed (current/min/max MHz + active governor)
 - **Memory Tracking** - Total, used, free, and active memory with percentage gauges
-- **GPU Monitoring** - NVIDIA GPU utilization, memory, temperature, and power draw via nvidia-smi
+- **GPU Monitoring** - NVIDIA GPU utilization, memory, temperature, power draw, and live clock speed (current/max MHz) via nvidia-smi
 - **Disk Usage** - Multi-partition disk monitoring with usage percentages
 - **Network I/O** - Real-time network throughput (upload/download speeds)
 - **Process Monitoring** - Top memory-consuming processes with CPU usage
@@ -29,16 +29,33 @@ Real-time system monitoring dashboard for NVIDIA DGX Spark (GB10) with comprehen
 
 ## Prerequisites
 
-- **Node.js** v25+ (via nvm recommended)
+- **Node.js** v20+ (via nvm recommended)
 - **NVIDIA GPU** with nvidia-smi installed
 - **Linux** - Tested on Ubuntu 24.04 (ARM64 / DGX Spark GB10)
 - **Ollama** (optional) - For LLM model management features
 
-## Quick Start
+## One-Click Install
+
+Installs Node dependencies, builds the production bundle, and registers a `systemd --user` service (auto-restart on failure, survives logout via `loginctl enable-linger`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/raguraja/dgx-spark-status/master/install.sh | bash
+```
+
+Re-run the same command any time to pull the latest changes, rebuild, and restart the service. The dashboard will be available at `http://localhost:9000`.
+
+Manage it with:
+```bash
+systemctl --user status dgx-spark-status.service
+systemctl --user restart dgx-spark-status.service
+journalctl --user -u dgx-spark-status.service -f
+```
+
+## Manual Install
 
 ```bash
 # Clone the repository
-git clone https://github.com/thx0701/dgx-spark-status.git
+git clone https://github.com/raguraja/dgx-spark-status.git
 cd dgx-spark-status
 
 # Install dependencies
@@ -57,11 +74,32 @@ npm run build
 node server.js
 ```
 
-### Systemd Service
+### Systemd Service (manual)
+
+If you don't use `install.sh`, register the same `systemd --user` service by hand:
 
 ```bash
-sudo cp dgx-dashboard.service /etc/systemd/system/
-sudo systemctl enable --now dgx-dashboard
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/dgx-spark-status.service <<EOF
+[Unit]
+Description=DGX Spark Status Dashboard
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=$(pwd)
+ExecStart=$(command -v node) $(pwd)/server.js
+Restart=on-failure
+RestartSec=5
+Environment=NODE_ENV=production
+Environment=PORT=9000
+
+[Install]
+WantedBy=default.target
+EOF
+
+systemctl --user daemon-reload
+systemctl --user enable --now dgx-spark-status.service
 ```
 
 ## Configuration
@@ -129,6 +167,7 @@ Ollama model management endpoint.
 
 Originally created by [Phanes](https://github.com/Viroscope) @ [OnticEntia.ai](https://github.com/Viroscope)
 Extended with inference engine integration (llama.cpp, vLLM) and UI improvements by [thx0701](https://github.com/thx0701)
+CPU/GPU live clock speed monitoring and one-click installer added by [raguraja](https://github.com/raguraja)
 
 ## License
 
@@ -166,7 +205,7 @@ NVIDIA DGX Spark (GB10) 即時系統監控面板，提供完整的 GPU、CPU、�
 ## 快速開始
 
 ```bash
-git clone https://github.com/thx0701/dgx-spark-status.git
+git clone https://github.com/raguraja/dgx-spark-status.git
 cd dgx-spark-status
 npm install
 npm run dev
@@ -184,3 +223,4 @@ npm run dev
 
 原始專案由 [Phanes](https://github.com/Viroscope) @ [OnticEntia.ai](https://github.com/Viroscope) 建立。
 推論引擎整合（llama.cpp、vLLM）及 UI 改進由 [thx0701](https://github.com/thx0701) 擴充。
+CPU/GPU 即時頻率監控及一鍵安裝腳本由 [raguraja](https://github.com/raguraja) 新增。

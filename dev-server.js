@@ -9,6 +9,163 @@ const execAsync = promisify(exec);
 const UPDATE_INTERVAL = 1000;
 const LLAMA_SERVER = 'http://127.0.0.1:8001';
 
+// Tracks how long the currently-loaded model has been running per engine
+const modelRunTracker = {
+  llama: { model: null, since: null },
+  vllm: { model: null, since: null },
+  ollama: { model: null, since: null }
+};
+
+function trackModelRun(engine, isRunning, model) {
+  const tracker = modelRunTracker[engine];
+  const key = isRunning ? (model || 'unknown') : null;
+  if (key) {
+    if (tracker.model !== key) {
+      tracker.model = key;
+      tracker.since = Date.now();
+    }
+  } else {
+    tracker.model = null;
+    tracker.since = null;
+  }
+  return tracker.since ? Math.floor((Date.now() - tracker.since) / 1000) : null;
+}
+
+// Read live CPU frequency from cpufreq sysfs (per-core + governor)
+async function getCPUFrequency() {
+  try {
+    const { stdout } = await execAsync('cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq 2>/dev/null');
+    const perCoreMHz = stdout.trim().split('\n').map(v => Math.round(parseInt(v) / 1000)).filter(n => !isNaN(n));
+    if (perCoreMHz.length === 0) return { currentMHz: null, minMHz: null, maxMHz: null, governor: null, perCoreMHz: [] };
+
+    const [govRes, minRes, maxRes] = await Promise.all([
+      execAsync('cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null').catch(() => ({ stdout: '' })),
+      execAsync('cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq 2>/dev/null').catch(() => ({ stdout: '' })),
+      execAsync('cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null').catch(() => ({ stdout: '' }))
+    ]);
+
+    return {
+      currentMHz: Math.round(perCoreMHz.reduce((a, b) => a + b, 0) / perCoreMHz.length),
+      minMHz: minRes.stdout.trim() ? Math.round(parseInt(minRes.stdout) / 1000) : null,
+      maxMHz: maxRes.stdout.trim() ? Math.round(parseInt(maxRes.stdout) / 1000) : null,
+      governor: govRes.stdout.trim() || null,
+      perCoreMHz
+    };
+  } catch (e) {
+    return { currentMHz: null, minMHz: null, maxMHz: null, governor: null, perCoreMHz: [] };
+  }
+}
+
+// Aggregate disk read/write throughput
+async function getDiskIO() {
+  try {
+    const io = await si.fsStats();
+    return {
+      readMBps: parseFloat(((io.rx_sec || 0) / (1024 ** 2)).toFixed(2)),
+      writeMBps: parseFloat(((io.wx_sec || 0) / (1024 ** 2)).toFixed(2))
+    };
+  } catch (e) {
+    return { readMBps: 0, writeMBps: 0 };
+  }
+}
+
+// Known-noise units that shouldn't page anyone on this box: NFS mounts to a
+// host that's frequently offline, suspend hooks that don't apply to an
+// always-on server, and Ubuntu's crash-report notifier.
+const IGNORED_FAILED_UNIT_PATTERNS = [
+  /^mnt-hub-/,
+  /suspend/,
+  /^update-notifier-crash\.service$/
+];
+
+function isIgnoredUnit(name) {
+  return IGNORED_FAILED_UNIT_PATTERNS.some(re => re.test(name));
+}
+
+// Surface systemd degraded state + failed units (system + user scope)
+async function getSystemdHealth() {
+  const parseFailed = (out) => out.trim().split('\n').filter(Boolean).map(line => line.trim().split(/\s+/)[0]);
+
+  let rawState = 'unknown';
+  try {
+    const { stdout } = await execAsync('systemctl is-system-running 2>&1');
+    rawState = stdout.trim();
+  } catch (e) {
+    rawState = (e.stdout || '').trim() || 'unknown';
+  }
+
+  const [sysFailed, userFailed] = await Promise.all([
+    execAsync("systemctl --failed --no-legend --plain 2>/dev/null").catch(() => ({ stdout: '' })),
+    execAsync("systemctl --user --failed --no-legend --plain 2>/dev/null").catch(() => ({ stdout: '' }))
+  ]);
+
+  const allFailed = [...parseFailed(sysFailed.stdout || ''), ...parseFailed(userFailed.stdout || '')];
+  const failedUnits = allFailed.filter(u => !isIgnoredUnit(u));
+  const ignoredUnits = allFailed.filter(u => isIgnoredUnit(u));
+
+  // systemctl counts ignored units toward "degraded" too; override so the
+  // dashboard only flags degraded when something actionable is failing.
+  const state = failedUnits.length > 0 ? 'degraded' : (rawState === 'degraded' ? 'running' : rawState);
+
+  return {
+    state,
+    failedUnits,
+    failedCount: failedUnits.length,
+    ignoredUnits,
+    ignoredCount: ignoredUnits.length
+  };
+}
+
+// Get top GPU-consuming processes (PID, command, SM%, VRAM)
+async function getGPUProcesses(limit = 5) {
+  try {
+    const num = v => (v === '-' || v == null) ? 0 : (parseInt(v) || 0);
+
+    const pmonMap = {};
+    try {
+      const { stdout } = await execAsync('nvidia-smi pmon -c 1 2>/dev/null');
+      for (const line of stdout.split('\n')) {
+        if (line.startsWith('#') || !line.trim()) continue;
+        const p = line.trim().split(/\s+/);
+        if (p.length < 5 || p[1] === '-') continue;
+        const pid = parseInt(p[1]);
+        if (!pid) continue;
+        pmonMap[pid] = {
+          type:    p[2] === '-' ? 'C' : p[2],
+          sm:      num(p[3]),
+          command: p[p.length - 1] === '-' ? '?' : p[p.length - 1],
+        };
+      }
+    } catch (_) {}
+
+    const procs = [];
+    try {
+      const { stdout } = await execAsync(
+        'nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv,noheader,nounits 2>/dev/null'
+      );
+      for (const line of stdout.trim().split('\n')) {
+        if (!line.trim()) continue;
+        const parts = line.split(',').map(s => s.trim());
+        if (parts.length < 3) continue;
+        const pid     = parseInt(parts[0]);
+        if (!pid) continue;
+        const name    = parts[1].split('/').pop().substring(0, 20);
+        const mib     = parts[2] === '[N/A]' ? null : parseFloat(parts[2]);
+        const vramGB  = mib != null && !isNaN(mib) ? parseFloat((mib / 1024).toFixed(2)) : null;
+        const pm      = pmonMap[pid] || { type: 'C', sm: 0 };
+        procs.push({ pid, command: name, type: pm.type, sm: pm.sm, vramGB });
+      }
+    } catch (_) {}
+
+    const totalVramGB = parseFloat(procs.reduce((s, p) => s + (p.vramGB || 0), 0).toFixed(2));
+
+    procs.sort((a, b) => ((b.vramGB || 0) - (a.vramGB || 0)) || (b.sm - a.sm));
+    return { processes: procs.slice(0, limit), totalVramGB };
+  } catch (e) {
+    return { processes: [], totalVramGB: 0 };
+  }
+}
+
 // Model notes — user-editable, stored in JSON file
 const NOTES_FILE = '/opt/dgx-spark-status/model-notes.json';
 
@@ -397,11 +554,11 @@ async function getTopProcesses(limit = 10) {
 async function getNvidiaGPUInfo() {
   try {
     const { stdout } = await execAsync(
-      'nvidia-smi --query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory,temperature.gpu,power.draw,power.limit --format=csv,noheader,nounits'
+      'nvidia-smi --query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory,temperature.gpu,power.draw,power.limit,clocks.sm,clocks.max.sm --format=csv,noheader,nounits'
     );
 
     const gpus = stdout.trim().split('\n').map(line => {
-      const [index, name, memTotal, memUsed, memFree, utilGpu, utilMem, temp, powerDraw, powerLimit] =
+      const [index, name, memTotal, memUsed, memFree, utilGpu, utilMem, temp, powerDraw, powerLimit, clockSm, clockMaxSm] =
         line.split(',').map(s => s.trim());
 
       const parseValue = (val) => {
@@ -425,6 +582,8 @@ async function getNvidiaGPUInfo() {
         temperatureGpu: parseValue(temp),
         powerDraw: parseValue(powerDraw),
         powerLimit: parseValue(powerLimit),
+        clockMHz: parseValue(clockSm),
+        clockMaxMHz: parseValue(clockMaxSm),
         unifiedMemory: memTotal === '[N/A]' // Indicate unified memory
       };
     });
@@ -439,21 +598,30 @@ async function getNvidiaGPUInfo() {
 // Collect system metrics
 async function getSystemMetrics() {
   try {
-    const [cpu, mem, currentLoad, osInfo, gpuData, processes, llamaInfo, vllmInfo, ollamaInfo, availableModels, fsSize, time, networkStats] = await Promise.all([
+    const [cpu, mem, currentLoad, cpuTemp, cpuFreq, osInfo, gpuData, processes, gpuResult, llamaInfo, vllmInfo, ollamaInfo, availableModels, fsSize, diskIO, time, networkStats, systemdHealth] = await Promise.all([
       si.cpu(),
       si.mem(),
       si.currentLoad(),
+      si.cpuTemperature(),
+      getCPUFrequency(),
       si.osInfo(),
       getNvidiaGPUInfo(),
       getTopProcesses(10),
+      getGPUProcesses(5),
       getLlamaInfo(),
       getVllmInfo(),
       getOllamaInfo(),
       getAvailableModels(),
       si.fsSize(),
+      getDiskIO(),
       si.time(),
-      si.networkStats()
+      si.networkStats(),
+      getSystemdHealth()
     ]);
+
+    llamaInfo.runningSinceSeconds = trackModelRun('llama', llamaInfo.status === 'running', llamaInfo.model);
+    vllmInfo.runningSinceSeconds = trackModelRun('vllm', vllmInfo.status === 'running', vllmInfo.model);
+    ollamaInfo.runningSinceSeconds = trackModelRun('ollama', !!ollamaInfo.runningModel, ollamaInfo.runningModel);
 
     const physical = networkStats.filter(n => n.iface !== 'lo' && !n.iface.startsWith('veth') && !n.iface.startsWith('br-'));
     const totalRx = physical.reduce((sum, n) => sum + (n.rx_sec || 0), 0);
@@ -478,7 +646,14 @@ async function getSystemMetrics() {
         usage: parseFloat(currentLoad.currentLoad.toFixed(2)),
         perCore: currentLoad.cpus.map(core => ({
           load: parseFloat(core.load.toFixed(2))
-        }))
+        })),
+        temperature: cpuTemp.main ?? null,
+        temperatureMax: cpuTemp.max ?? null,
+        currentMHz: cpuFreq.currentMHz,
+        minMHz: cpuFreq.minMHz,
+        maxMHz: cpuFreq.maxMHz,
+        governor: cpuFreq.governor,
+        perCoreMHz: cpuFreq.perCoreMHz
       },
       memory: {
         total: mem.total,
@@ -489,10 +664,20 @@ async function getSystemMetrics() {
         usagePercent: parseFloat(((mem.used / mem.total) * 100).toFixed(2)),
         totalGB: parseFloat((mem.total / (1024 ** 3)).toFixed(2)),
         usedGB: parseFloat((mem.used / (1024 ** 3)).toFixed(2)),
-        freeGB: parseFloat((mem.free / (1024 ** 3)).toFixed(2))
+        freeGB: parseFloat((mem.free / (1024 ** 3)).toFixed(2)),
+        swapTotal: mem.swaptotal,
+        swapUsed: mem.swapused,
+        swapFree: mem.swapfree,
+        swapUsagePercent: mem.swaptotal > 0 ? parseFloat(((mem.swapused / mem.swaptotal) * 100).toFixed(2)) : 0,
+        swapTotalGB: parseFloat((mem.swaptotal / (1024 ** 3)).toFixed(2)),
+        swapUsedGB: parseFloat((mem.swapused / (1024 ** 3)).toFixed(2))
       },
       gpu: gpuData,
+      gpuVramUsedGB: gpuResult.totalVramGB,
       processes: processes,
+      gpuProcesses: gpuResult.processes,
+      diskIO,
+      systemdHealth,
       inference: {
         llama: llamaInfo,
         vllm: vllmInfo,

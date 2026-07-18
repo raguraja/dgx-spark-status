@@ -11,6 +11,7 @@
   const HISTORY_LEN = 60;
   let cpuHistory = $state(Array(HISTORY_LEN).fill(0));
   let gpuHistory = $state(Array(HISTORY_LEN).fill(0));
+  let swapHistory = $state(Array(HISTORY_LEN).fill(0));
   let netRxHistory = $state(Array(HISTORY_LEN).fill(0));
   let netTxHistory = $state(Array(HISTORY_LEN).fill(0));
 
@@ -29,6 +30,7 @@
         metrics = message.data;
         cpuHistory = pushHistory(cpuHistory, message.data.cpu?.usage || 0);
         gpuHistory = pushHistory(gpuHistory, message.data.gpu?.[0]?.utilizationGpu || 0);
+        swapHistory = pushHistory(swapHistory, message.data.memory?.swapUsagePercent || 0);
         const net = message.data.network?.find(n => n.iface === 'all') || message.data.network?.[0];
         netRxHistory = pushHistory(netRxHistory, net?.rx_sec_mb || 0);
         netTxHistory = pushHistory(netTxHistory, net?.tx_sec_mb || 0);
@@ -87,6 +89,16 @@
   function formatBytes(bytes) {
     return (bytes / (1024 ** 3)).toFixed(2);
   }
+
+  function formatDuration(seconds) {
+    if (seconds == null) return null;
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
+    const s = Math.floor(seconds % 60);
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
+  }
 </script>
 
 <div class="dashboard">
@@ -97,6 +109,14 @@
       {#if metrics?.uptime}
         <div class="uptime">
           Uptime: {metrics.uptime.days}d {metrics.uptime.hours}h {metrics.uptime.minutes}m
+        </div>
+      {/if}
+      {#if metrics?.systemdHealth}
+        <div
+          class="systemd-health {metrics.systemdHealth.state === 'running' ? 'ok' : metrics.systemdHealth.failedCount > 0 ? 'bad' : 'warn'}"
+          title={metrics.systemdHealth.failedUnits.length > 0 ? `Failed: ${metrics.systemdHealth.failedUnits.join(', ')}` : 'No failed units'}
+        >
+          systemd: {metrics.systemdHealth.state}{metrics.systemdHealth.failedCount > 0 ? ` (${metrics.systemdHealth.failedCount} failed)` : ''}
         </div>
       {/if}
     </div>
@@ -115,6 +135,12 @@
           <div class="stat-info">
             <h2>CPU</h2>
             <div class="stat-detail">{metrics.cpu.physicalCores}C/{metrics.cpu.cores}T {metrics.cpu.speed}GHz</div>
+            {#if metrics.cpu.currentMHz != null}
+              <div class="stat-detail freq-detail">{(metrics.cpu.currentMHz / 1000).toFixed(2)} GHz{#if metrics.cpu.governor} · {metrics.cpu.governor}{/if}</div>
+            {/if}
+            {#if metrics.cpu.temperature != null}
+              <div class="stat-detail {metrics.cpu.temperature >= 90 ? 'temp-critical' : metrics.cpu.temperature >= 75 ? 'temp-warning' : ''}">{metrics.cpu.temperature.toFixed(0)}°C</div>
+            {/if}
           </div>
         </div>
         <div class="sparkline-container">
@@ -137,6 +163,9 @@
                 {#if gpu.temperatureGpu}{gpu.temperatureGpu}°C{/if}
                 {#if gpu.powerDraw !== null} • {gpu.powerDraw}W{/if}
               </div>
+              {#if gpu.clockMHz != null}
+                <div class="stat-detail freq-detail">{gpu.clockMHz} MHz{#if gpu.clockMaxMHz != null} / {gpu.clockMaxMHz} MHz{/if}</div>
+              {/if}
             </div>
           </div>
           <div class="sparkline-container">
@@ -176,24 +205,67 @@
         </div>
       {/if}
 
+      <!-- Swap -->
+      {#if metrics.memory}
+        {@const swapTotal = metrics.memory.swapTotalGB ?? 0}
+        {@const swapPct = metrics.memory.swapUsagePercent ?? 0}
+        <div class="card stat-card">
+          <div class="stat-top">
+            <div class="stat-info" style="width:100%">
+              <h2>Swap</h2>
+              {#if swapTotal > 0}
+                <div class="mem-total-compact {swapPct >= 90 ? 'swap-critical' : swapPct >= 70 ? 'swap-warning' : ''}">{metrics.memory.swapUsedGB} / {swapTotal} GB</div>
+              {:else}
+                <div class="stat-detail">Not configured</div>
+              {/if}
+            </div>
+          </div>
+          {#if swapTotal > 0}
+            <div class="mem-bar-container">
+              <div class="mem-bar">
+                <div class="mem-bar-swap {swapPct >= 90 ? 'critical' : swapPct >= 70 ? 'warning' : ''}" style="width: {swapPct}%"></div>
+              </div>
+            </div>
+            <div class="sparkline-container">
+              <svg viewBox="0 0 120 28" preserveAspectRatio="none" class="sparkline">
+                <path d={sparklineArea(swapHistory, 120, 28)} fill="rgba(233,30,99,0.15)" />
+                <path d={sparklinePath(swapHistory, 120, 28)} fill="none" stroke="#e91e63" stroke-width="1.5" />
+              </svg>
+            </div>
+          {/if}
+        </div>
+      {/if}
+
       <!-- Disk -->
       {#if metrics.disk}
-        {@const disk = metrics.disk.find(d => d.mount === '/') || metrics.disk[0]}
+        {@const disks = metrics.disk.filter(d => d.fs.startsWith('/dev/') && d.sizeGB > 0)}
         <div class="card stat-card">
           <div class="stat-top">
             <div class="stat-info" style="width:100%">
               <h2>Disk</h2>
-              <div class="mem-total-compact">{disk.usedGB} / {disk.sizeGB} GB</div>
+              <div class="stat-detail">{disks.length} volume{disks.length === 1 ? '' : 's'}</div>
+              {#if metrics.diskIO}
+                <div class="net-stats">
+                  <span class="net-rx">↓ {metrics.diskIO.readMBps.toFixed(1)} MB/s</span>
+                  <span class="net-tx">↑ {metrics.diskIO.writeMBps.toFixed(1)} MB/s</span>
+                </div>
+              {/if}
             </div>
           </div>
-          <div class="mem-bar-container">
-            <div class="mem-bar">
-              <div class="mem-bar-disk" style="width: {disk.usagePercent}%"></div>
-            </div>
-          </div>
-          <div class="mem-legend-compact">
-            <span><span class="mem-dot disk"></span>Used {disk.usagePercent}%</span>
-            <span><span class="mem-dot free"></span>Free {disk.availableGB} GB</span>
+          <div class="disk-list">
+            {#each disks as disk}
+              <div class="disk-entry">
+                <div class="disk-entry-top">
+                  <span class="disk-mount" title={disk.mount}>{disk.mount === '/' ? 'root' : disk.mount.split('/').pop()}</span>
+                  <span class="disk-usage-text {disk.usagePercent >= 90 ? 'swap-critical' : disk.usagePercent >= 75 ? 'swap-warning' : ''}">{disk.usedGB}/{disk.sizeGB} GB</span>
+                </div>
+                <div class="mem-bar-container">
+                  <div class="mem-bar">
+                    <div class="mem-bar-disk {disk.usagePercent >= 90 ? 'critical' : disk.usagePercent >= 75 ? 'warning' : ''}" style="width: {disk.usagePercent}%"></div>
+                  </div>
+                </div>
+              </div>
+            {/each}
           </div>
         </div>
       {/if}
@@ -245,6 +317,29 @@
       </div>
     {/if}
 
+    <!-- Row 2b: GPU Processes (compact) -->
+    {#if metrics.gpuProcesses && metrics.gpuProcesses.length > 0}
+      <div class="card processes-row">
+        <h2>GPU Processes {#if metrics.gpuVramUsedGB}<span class="stat-detail">{metrics.gpuVramUsedGB.toFixed(1)} GB total</span>{/if}</h2>
+        <div class="processes-compact">
+          {#each metrics.gpuProcesses as proc}
+            <div class="process-compact">
+              <div class="process-info">
+                <span class="process-name" title="{proc.command} (pid {proc.pid})">
+                  {proc.command}
+                </span>
+                <span class="process-user-compact">{proc.type} · {proc.pid}</span>
+              </div>
+              <div class="process-stats">
+                {#if proc.vramGB != null}<span class="process-mem-compact">{proc.vramGB} GB</span>{/if}
+                <span class="process-cpu-compact">{proc.sm}% SM</span>
+              </div>
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
     <!-- Row 3: All Models side by side -->
     {#if metrics.inference}
       <div class="models-row">
@@ -275,6 +370,7 @@
                     {#if isRunning && metrics.inference.llama.paramSize}<span class="model-params">{metrics.inference.llama.paramSize}</span>{/if}
                     {#if model.ctx}<span class="model-params">ctx: {(model.ctx / 1024).toFixed(0)}K</span>{/if}
                     {#if isRunning && metrics.inference.llama.ctxSize}<span class="model-params active-ctx">active: {(metrics.inference.llama.ctxSize / 1024).toFixed(0)}K</span>{/if}
+                    {#if isRunning && metrics.inference.llama.status === 'running' && metrics.inference.llama.runningSinceSeconds != null}<span class="model-params">up {formatDuration(metrics.inference.llama.runningSinceSeconds)}</span>{/if}
                   </div>
                   {#if editingNote === noteId}
                     <div class="note-edit">
@@ -320,6 +416,7 @@
                   <div class="model-info">
                     <span class="model-size">{model.sizeGB} GB</span>
                     <span class="model-params">{model.name.split('/')[0]}</span>
+                    {#if isRunning && metrics.inference.vllm.status === 'running' && metrics.inference.vllm.runningSinceSeconds != null}<span class="model-params">up {formatDuration(metrics.inference.vllm.runningSinceSeconds)}</span>{/if}
                   </div>
                   {#if editingNote === noteId}
                     <div class="note-edit">
@@ -362,6 +459,7 @@
                       {#if model.quantFormat}<span class="model-quant">{model.quantFormat}</span>{/if}
                       {#if model.paramSize}<span class="model-params">{model.paramSize}</span>{/if}
                       {#if model.family}<span class="model-params">{model.family}</span>{/if}
+                      {#if isRunning && metrics.inference.ollama.runningSinceSeconds != null}<span class="model-params">up {formatDuration(metrics.inference.ollama.runningSinceSeconds)}</span>{/if}
                     </div>
                     {#if editingNote === noteId}
                       <div class="note-edit">
@@ -424,6 +522,16 @@
   .system-name { color: #666; font-size: 0.85rem; }
   .uptime { color: #888; font-size: 0.75rem; }
 
+  .systemd-health {
+    font-size: 0.75rem;
+    padding: 0.1rem 0.5rem;
+    border-radius: 4px;
+    cursor: default;
+  }
+  .systemd-health.ok { color: #76b900; }
+  .systemd-health.warn { color: #ffc107; }
+  .systemd-health.bad { color: #f44336; background: rgba(244,67,54,0.1); }
+
   h2 {
     margin: 0 0 0.3rem 0;
     color: #76b900;
@@ -454,7 +562,7 @@
   /* Row 1: Stats row — horizontal scroll on mobile */
   .stats-row {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(6, 1fr);
     gap: 0.5rem;
     margin-bottom: 0.5rem;
   }
@@ -517,6 +625,19 @@
   .mem-bar-gpu { height: 100%; background: #ff9800; transition: width 0.5s; }
   .mem-bar-os { height: 100%; background: #00d4ff; transition: width 0.5s; }
   .mem-bar-disk { height: 100%; background: #9c27b0; transition: width 0.5s; }
+  .mem-bar-swap { height: 100%; background: #e91e63; transition: width 0.5s; }
+  .mem-bar-swap.warning { background: #ffc107; }
+  .mem-bar-swap.critical { background: #f44336; }
+  .mem-bar-disk.warning { background: #ffc107; }
+  .mem-bar-disk.critical { background: #f44336; }
+
+  .swap-warning { color: #ffc107 !important; }
+  .swap-critical { color: #f44336 !important; }
+
+  .temp-warning { color: #ffc107 !important; }
+  .temp-critical { color: #f44336 !important; }
+
+  .freq-detail { color: #00d4ff !important; font-weight: 600; }
 
   .mem-legend-compact {
     display: flex;
@@ -534,6 +655,38 @@
   .mem-dot.os { background: #00d4ff; }
   .mem-dot.disk { background: #9c27b0; }
   .mem-dot.free { background: #2a2a2a; border: 1px solid #555; }
+
+  /* Disk list (multi-volume) */
+  .disk-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  .disk-entry {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+  }
+  .disk-entry-top {
+    display: flex;
+    justify-content: space-between;
+    gap: 0.4rem;
+    font-size: 0.65rem;
+    color: #ccc;
+  }
+  .disk-mount {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 60%;
+  }
+  .disk-usage-text {
+    color: #888;
+    flex-shrink: 0;
+  }
 
   /* Network */
   .net-stats {
