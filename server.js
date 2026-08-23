@@ -1,5 +1,10 @@
-import { handler } from './build/handler.js';
 import express from 'express';
+
+process.loadEnvFile(new URL('./.env', import.meta.url));
+
+// Dynamic import so the .env load above completes before SvelteKit's
+// server module graph evaluates and snapshots process.env into private_env.
+const { handler } = await import('./build/handler.js');
 
 const app = express();
 

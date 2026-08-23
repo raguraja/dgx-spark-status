@@ -12,8 +12,7 @@ const LLAMA_SERVER = 'http://127.0.0.1:8001';
 // Tracks how long the currently-loaded model has been running per engine
 const modelRunTracker = {
   llama: { model: null, since: null },
-  vllm: { model: null, since: null },
-  ollama: { model: null, since: null }
+  vllm: { model: null, since: null }
 };
 
 function trackModelRun(engine, isRunning, model) {
@@ -469,52 +468,6 @@ async function getVllmInfo() {
   }
 }
 
-// Get Ollama info
-async function getOllamaInfo() {
-  try {
-    const res = await fetch('http://127.0.0.1:11434/api/tags', { signal: AbortSignal.timeout(2000) });
-    if (!res.ok) return { engine: 'Ollama', available: false, status: 'stopped', models: [], port: 11434 };
-    const data = await res.json();
-    const models = (data.models || []).map(m => {
-      const sizeGB = m.size ? parseFloat((m.size / (1024 ** 3)).toFixed(1)) : null;
-      // Parse quant from model details or name
-      const quantFormat = m.details?.quantization_level || null;
-      const paramSize = m.details?.parameter_size || null;
-      return {
-        name: m.name,
-        sizeGB,
-        quantFormat,
-        paramSize,
-        family: m.details?.family || null,
-        modified: m.modified_at
-      };
-    });
-
-    // Check if any model is currently loaded (running)
-    let runningModel = null;
-    try {
-      const psRes = await fetch('http://127.0.0.1:11434/api/ps', { signal: AbortSignal.timeout(2000) });
-      if (psRes.ok) {
-        const psData = await psRes.json();
-        if (psData.models && psData.models.length > 0) {
-          runningModel = psData.models[0].name;
-        }
-      }
-    } catch (e) {}
-
-    return {
-      engine: 'Ollama',
-      available: true,
-      status: 'running',
-      models,
-      runningModel,
-      port: 11434
-    };
-  } catch (error) {
-    return { engine: 'Ollama', available: false, status: 'stopped', models: [], port: 11434 };
-  }
-}
-
 // Get top memory-consuming processes
 async function getTopProcesses(limit = 10) {
   try {
@@ -598,7 +551,7 @@ async function getNvidiaGPUInfo() {
 // Collect system metrics
 async function getSystemMetrics() {
   try {
-    const [cpu, mem, currentLoad, cpuTemp, cpuFreq, osInfo, gpuData, processes, gpuResult, llamaInfo, vllmInfo, ollamaInfo, availableModels, fsSize, diskIO, time, networkStats, systemdHealth] = await Promise.all([
+    const [cpu, mem, currentLoad, cpuTemp, cpuFreq, osInfo, gpuData, processes, gpuResult, llamaInfo, vllmInfo, availableModels, fsSize, diskIO, time, networkStats, systemdHealth] = await Promise.all([
       si.cpu(),
       si.mem(),
       si.currentLoad(),
@@ -610,7 +563,6 @@ async function getSystemMetrics() {
       getGPUProcesses(5),
       getLlamaInfo(),
       getVllmInfo(),
-      getOllamaInfo(),
       getAvailableModels(),
       si.fsSize(),
       getDiskIO(),
@@ -621,7 +573,6 @@ async function getSystemMetrics() {
 
     llamaInfo.runningSinceSeconds = trackModelRun('llama', llamaInfo.status === 'running', llamaInfo.model);
     vllmInfo.runningSinceSeconds = trackModelRun('vllm', vllmInfo.status === 'running', vllmInfo.model);
-    ollamaInfo.runningSinceSeconds = trackModelRun('ollama', !!ollamaInfo.runningModel, ollamaInfo.runningModel);
 
     const physical = networkStats.filter(n => n.iface !== 'lo' && !n.iface.startsWith('veth') && !n.iface.startsWith('br-'));
     const totalRx = physical.reduce((sum, n) => sum + (n.rx_sec || 0), 0);
@@ -681,7 +632,6 @@ async function getSystemMetrics() {
       inference: {
         llama: llamaInfo,
         vllm: vllmInfo,
-        ollama: ollamaInfo,
         availableModels
       },
       disk: fsSize.map(disk => ({

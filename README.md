@@ -18,7 +18,6 @@ Real-time system monitoring dashboard for NVIDIA DGX Spark (GB10) with comprehen
 ### Inference Engine Integration
 - **llama.cpp** - Server status monitoring (port 8001), loaded model info
 - **vLLM** - Container-based model serving status, running model detection
-- **Ollama** - Model management: load/unload, pull, delete models
 
 ### UI Features
 - **Circular Gauges** - Clean visualization with yellow (70%) and red (90%) threshold indicators
@@ -32,7 +31,6 @@ Real-time system monitoring dashboard for NVIDIA DGX Spark (GB10) with comprehen
 - **Node.js** v20+ (via nvm recommended)
 - **NVIDIA GPU** with nvidia-smi installed
 - **Linux** - Tested on Ubuntu 24.04 (ARM64 / DGX Spark GB10)
-- **Ollama** (optional) - For LLM model management features
 
 ## One-Click Install
 
@@ -119,7 +117,6 @@ server: { host: '0.0.0.0', port: 9000 }
 ### Inference Engines
 Configure endpoints in `dev-server.js`:
 ```javascript
-const OLLAMA_API = 'http://localhost:11434';
 // llama.cpp: port 8001
 // vLLM: auto-detected via Docker containers
 ```
@@ -145,8 +142,7 @@ dgx-spark-status/
 │   │   └── websocket.js          # SSE client handler
 │   └── routes/
 │       └── api/
-│           ├── metrics/+server.js  # SSE metrics endpoint
-│           └── ollama/+server.js   # Ollama management API
+│           └── metrics/+server.js  # SSE metrics endpoint
 ├── dev-server.js           # Development server with SSE
 ├── server.js              # Production server
 ├── start.sh              # Startup script with nvm
@@ -157,11 +153,6 @@ dgx-spark-status/
 
 ### GET /api/metrics
 Server-Sent Events stream providing real-time system metrics every second.
-
-### POST /api/ollama
-Ollama model management endpoint.
-
-**Actions:** `pull` | `delete` | `load` | `unload`
 
 ## Credits
 

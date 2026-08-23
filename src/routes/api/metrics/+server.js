@@ -6,13 +6,29 @@ const execAsync = promisify(exec);
 const UPDATE_INTERVAL = 1000;
 const LLAMA_PROXY = 'http://127.0.0.1:8000';
 const LLAMA_SERVER = 'http://127.0.0.1:8001';
+const VLLM_SERVER = 'http://127.0.0.1:8100';
 
 // Tracks how long the currently-loaded model has been running per engine
 const modelRunTracker = {
   llama: { model: null, since: null },
-  vllm: { model: null, since: null },
-  ollama: { model: null, since: null }
+  vllm: { model: null, since: null }
 };
+
+// Tracks cumulative vLLM generation token counts to derive a live tok/s rate
+const vllmTokenTracker = { lastTotal: null, lastTime: null };
+
+function computeVllmTokensPerSec(currentTotal) {
+  const now = Date.now();
+  let tokensPerSec = null;
+  if (vllmTokenTracker.lastTotal != null && currentTotal >= vllmTokenTracker.lastTotal) {
+    const deltaTokens = currentTotal - vllmTokenTracker.lastTotal;
+    const deltaSeconds = (now - vllmTokenTracker.lastTime) / 1000;
+    if (deltaSeconds > 0) tokensPerSec = deltaTokens / deltaSeconds;
+  }
+  vllmTokenTracker.lastTotal = currentTotal;
+  vllmTokenTracker.lastTime = now;
+  return tokensPerSec;
+}
 
 function trackModelRun(engine, isRunning, model) {
   const tracker = modelRunTracker[engine];
@@ -233,37 +249,58 @@ async function getLlamaInfo() {
   }
 }
 
-// Get vLLM container info
+// Get vLLM server info (bare process or docker container, either works)
 async function getVllmInfo() {
+  let containers = [];
   try {
     const { stdout } = await execAsync("docker ps --filter 'name=vllm' --format '{{.Names}}|{{.Status}}|{{.Ports}}' 2>/dev/null");
     const running = stdout.trim();
-    let containers = [];
     if (running) {
       containers = running.split('\n').map(line => {
         const [name, status, ports] = line.split('|');
         return { name, status, ports };
       });
     }
+  } catch (e) {}
 
-    // Try to get model info from any running vLLM
-    let model = null;
+  // The server itself is the source of truth for availability, since vLLM
+  // may run as a bare process (not just in a named docker container).
+  let model = null;
+  let available = false;
+  try {
+    const { stdout: modelsOut } = await execAsync(`curl -s --max-time 2 ${VLLM_SERVER}/v1/models 2>/dev/null`);
+    const data = JSON.parse(modelsOut);
+    model = data?.data?.[0]?.id || null;
+    available = !!model;
+  } catch (e) {}
+
+  // Live tok/s from vLLM's Prometheus metrics: cumulative generation_tokens_total,
+  // differenced against the previous poll (same technique as network throughput).
+  let tokensPerSec = null;
+  let requestsRunning = null;
+  if (available) {
     try {
-      const { stdout: modelsOut } = await execAsync("curl -s --max-time 2 http://127.0.0.1:8100/v1/models 2>/dev/null");
-      const data = JSON.parse(modelsOut);
-      model = data?.data?.[0]?.id || null;
+      const { stdout: metricsOut } = await execAsync(`curl -s --max-time 2 ${VLLM_SERVER}/metrics 2>/dev/null`);
+      const genMatch = metricsOut.match(/^vllm:generation_tokens_total\{[^}]*\}\s+([\d.]+)/m);
+      const runMatch = metricsOut.match(/^vllm:num_requests_running\{[^}]*\}\s+([\d.]+)/m);
+      if (genMatch) tokensPerSec = computeVllmTokensPerSec(parseFloat(genMatch[1]));
+      if (runMatch) requestsRunning = parseFloat(runMatch[1]);
     } catch (e) {}
-
-    return {
-      engine: 'vLLM',
-      available: containers.length > 0,
-      status: containers.length > 0 ? 'running' : 'stopped',
-      model,
-      containers
-    };
-  } catch (error) {
-    return { engine: 'vLLM', available: false, status: 'stopped', model: null, containers: [] };
+  } else {
+    // Server is down; reset the tracker so a stale delta isn't reused on restart.
+    vllmTokenTracker.lastTotal = null;
+    vllmTokenTracker.lastTime = null;
   }
+
+  return {
+    engine: 'vLLM',
+    available,
+    status: available ? 'running' : 'stopped',
+    model,
+    tokensPerSec,
+    requestsRunning,
+    containers
+  };
 }
 
 // Get top memory-consuming processes

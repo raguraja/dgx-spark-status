@@ -2,6 +2,7 @@
   import { onMount, onDestroy } from 'svelte';
   import { subscribe, getCurrentMetrics, isWebSocketConnected } from './websocket.js';
   import Gauge from './Gauge.svelte';
+  import ClaudeUsage from './ClaudeUsage.svelte';
 
   let metrics = $state(null);
   let connected = $state(false);
@@ -292,6 +293,9 @@
           </div>
         </div>
       {/if}
+
+      <!-- Claude Usage -->
+      <ClaudeUsage />
     </div>
 
     <!-- Row 2: Processes (compact) -->
@@ -417,6 +421,7 @@
                     <span class="model-size">{model.sizeGB} GB</span>
                     <span class="model-params">{model.name.split('/')[0]}</span>
                     {#if isRunning && metrics.inference.vllm.status === 'running' && metrics.inference.vllm.runningSinceSeconds != null}<span class="model-params">up {formatDuration(metrics.inference.vllm.runningSinceSeconds)}</span>{/if}
+                    {#if isRunning && metrics.inference.vllm.tokensPerSec != null && metrics.inference.vllm.tokensPerSec > 0.5}<span class="model-params tok-rate">{metrics.inference.vllm.tokensPerSec.toFixed(1)} tok/s</span>{/if}
                   </div>
                   {#if editingNote === noteId}
                     <div class="note-edit">
@@ -439,50 +444,6 @@
             {/if}
           </div>
         </div>
-
-        <!-- Ollama -->
-        {#if metrics.inference.ollama}
-          <div class="card models-card">
-            <h2>Ollama {#if metrics.inference.ollama.available}<span class="engine-status running">● :{metrics.inference.ollama.port}</span>{:else}<span class="engine-status stopped">○ stopped</span>{/if}</h2>
-            <div class="models-list">
-              {#if metrics.inference.ollama.models && metrics.inference.ollama.models.length > 0}
-                {#each metrics.inference.ollama.models as model}
-                  {@const isRunning = metrics.inference.ollama.runningModel === model.name}
-                  {@const noteId = `ollama:${model.name}`}
-                  <div class="model-item {isRunning ? 'loaded' : ''}">
-                    <div class="model-header-row">
-                      <div class="model-name">{model.name}</div>
-                      {#if isRunning}<span class="running-badge">LOADED</span>{/if}
-                    </div>
-                    <div class="model-info">
-                      {#if model.sizeGB}<span class="model-size">{model.sizeGB} GB</span>{/if}
-                      {#if model.quantFormat}<span class="model-quant">{model.quantFormat}</span>{/if}
-                      {#if model.paramSize}<span class="model-params">{model.paramSize}</span>{/if}
-                      {#if model.family}<span class="model-params">{model.family}</span>{/if}
-                      {#if isRunning && metrics.inference.ollama.runningSinceSeconds != null}<span class="model-params">up {formatDuration(metrics.inference.ollama.runningSinceSeconds)}</span>{/if}
-                    </div>
-                    {#if editingNote === noteId}
-                      <div class="note-edit">
-                        <textarea bind:value={noteInput} placeholder="Add note..." rows="2" onkeydown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); saveNote(noteId); } if (e.key === 'Escape') cancelEdit(); }}></textarea>
-                        <div class="note-actions">
-                          <button class="note-btn save" onclick={() => saveNote(noteId)}>Save</button>
-                          <button class="note-btn cancel" onclick={cancelEdit}>Cancel</button>
-                        </div>
-                      </div>
-                    {:else}
-                      <div class="note-display" onclick={() => startEditNote(noteId, getNote(noteId))}>
-                        {#if getNote(noteId)}<span class="note-text">{getNote(noteId)}</span>{/if}
-                        <span class="note-edit-icon" title="Edit note">✏️</span>
-                      </div>
-                    {/if}
-                  </div>
-                {/each}
-              {:else}
-                <div class="model-info"><span class="model-params">No models</span></div>
-              {/if}
-            </div>
-          </div>
-        {/if}
       </div>
     {/if}
 
@@ -562,7 +523,7 @@
   /* Row 1: Stats row — horizontal scroll on mobile */
   .stats-row {
     display: grid;
-    grid-template-columns: repeat(6, 1fr);
+    grid-template-columns: repeat(7, 1fr);
     gap: 0.5rem;
     margin-bottom: 0.5rem;
   }
@@ -854,6 +815,7 @@
 
   .model-params { color: #888; }
   .model-params.active-ctx { color: #76b900; font-weight: 600; }
+  .model-params.tok-rate { color: #76b900; font-weight: 600; }
 
   /* Notes */
   .note-display {
